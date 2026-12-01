@@ -181,6 +181,14 @@ let transformSource = { width: 0, height: 0 };
 let activeJob = null;
 let batchFiles = [];
 let staticResultType = 'image/png';
+// Ảnh tĩnh đã xóa nền gần nhất, dùng làm nguồn cho "Ảnh → GIF" (giữ alpha).
+let staticProcessedImg: HTMLImageElement | null = null;
+let staticProcessedUrl: string | null = null;
+function clearStaticProcessed(): void {
+  if (staticProcessedUrl) URL.revokeObjectURL(staticProcessedUrl);
+  staticProcessedUrl = null;
+  staticProcessedImg = null;
+}
 
 // ─── i18n ─────────────────────────────────────────────────────────────────────
 let currentLang = (function() {
@@ -352,7 +360,7 @@ function switchTab(tab) {
     manualSeedHint.style.display = (tab === 'bgRemove') ? 'flex' : 'none';
   }
   if (originalWrap) {
-    if (tab === 'bgRemove') {
+    if (tab === 'bgRemove' || (tab === 'imgToGif' && isStaticImage)) {
       originalWrap.style.cursor = 'crosshair';
       originalWrap.title = t('originalWrapTitle');
     } else {
@@ -535,9 +543,7 @@ function switchImg2gifMode(mode) {
 
 function updateImg2gifOriginalPreview() {
   if (!img2gifOriginalThumb) return;
-  const srcImg = (resultImg && resultImg.src && resultImg.src.startsWith('blob:') && !resultImg.classList.contains('hidden')) 
-    ? resultImg 
-    : staticImgObj;
+  const srcImg = staticProcessedImg || staticImgObj;
   if (isStaticImage && srcImg) {
     img2gifOriginalPreviewCard?.classList.remove('hidden');
     img2gifNoOriginal?.classList.add('hidden');
@@ -690,7 +696,7 @@ eyedropBtn.addEventListener('click', () => {
   eyedropHint.style.display = eyedropActive ? 'block' : 'none';
 });
 
-originalImg.addEventListener('click', e => {
+originalImg.addEventListener('click', async e => {
   if (!superGif && !isStaticImage) return;
 
   const rect = originalImg.getBoundingClientRect();
@@ -716,8 +722,10 @@ originalImg.addEventListener('click', e => {
     // Thêm điểm seed thủ công kèm theo màu tại vị trí click
     customSeeds.push({x, y, color: [px[0], px[1], px[2]]});
     showToast(t('toastSeedAdded'), 'success');
-    if (isStaticImage) processStaticImage();
-    else processGif();
+    if (!isStaticImage) { processGif(); return; }
+    const ok = await processStaticImage();
+    // Đang ở tab Ảnh → GIF: tạo lại GIF ngay với các tùy chọn hiện tại.
+    if (ok && currentTab === 'imgToGif' && img2gifCurrentMode === 'original') createImg2Gif();
     return;
   }
 
@@ -751,6 +759,7 @@ function loadFile(file, preserveBatch = false) {
   frameCount  = 0;
   frameDelays = [];
   customSeeds = [];
+  clearStaticProcessed();
   if (sourceBlobUrl) { URL.revokeObjectURL(sourceBlobUrl); sourceBlobUrl = null; }
   if (resultBlobUrl) { URL.revokeObjectURL(resultBlobUrl); resultBlobUrl = null; }
   if (videoToGifUrl) { URL.revokeObjectURL(videoToGifUrl); videoToGifUrl = null; }
@@ -919,8 +928,13 @@ function autoDetectBgColor(canvas) {
 }
 
 // ─── Process Static Image ─────────────────────────────────────────────────────
-async function processStaticImage() {
-  if (!staticImgObj) return;
+/** Xóa nền ảnh tĩnh; trả về true khi kết quả đã sẵn sàng (kể cả staticProcessedImg). */
+function processStaticImage(): Promise<boolean> {
+  if (!staticImgObj) return Promise.resolve(false);
+  return new Promise<boolean>(resolve => runStaticImageJob(resolve));
+}
+
+function runStaticImageJob(resolve: (ok: boolean) => void): void {
   const job = beginJob();
 
   const tolerance = parseInt(toleranceSlider.value);
@@ -934,7 +948,7 @@ async function processStaticImage() {
 
   // Dùng setTimeout để UI kịp update
   setTimeout(() => {
-    if (job.cancelled) return;
+    if (job.cancelled) { resolve(false); return; }
     const W = staticImgObj.naturalWidth;
     const H = staticImgObj.naturalHeight;
     const tmpCanvas = document.createElement('canvas');
@@ -955,15 +969,38 @@ async function processStaticImage() {
     outputCanvas.height = crop.outH;
     const outputCtx = outputCanvas.getContext('2d');
     const requestedType = el('staticExportFormat').value;
+    // Bản PNG giữ alpha cho "Ảnh → GIF", độc lập với định dạng xuất ảnh tĩnh.
+    // toBlob chụp canvas ngay lúc gọi, nên gọi trước khi phủ nền trắng cho JPEG.
+    outputCtx.drawImage(tmpCanvas, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.outW, crop.outH);
+    const pngReady = new Promise<void>(done => {
+      outputCanvas.toBlob(pngBlob => {
+        if (!pngBlob || job.cancelled) { done(); return; }
+        const url = URL.createObjectURL(pngBlob);
+        const img = new Image();
+        img.onload = () => {
+          if (job.cancelled) { URL.revokeObjectURL(url); done(); return; }
+          clearStaticProcessed();
+          staticProcessedUrl = url;
+          staticProcessedImg = img;
+          updateImg2gifOriginalPreview();
+          done();
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); done(); };
+        img.src = url;
+      }, 'image/png');
+    });
     if (requestedType === 'image/jpeg') {
+      outputCtx.globalCompositeOperation = 'destination-over';
       outputCtx.fillStyle = '#ffffff';
       outputCtx.fillRect(0, 0, crop.outW, crop.outH);
+      outputCtx.globalCompositeOperation = 'source-over';
     }
-    outputCtx.drawImage(tmpCanvas, crop.x, crop.y, crop.w, crop.h, 0, 0, crop.outW, crop.outH);
 
-    outputCanvas.toBlob(blob => {
-      if (job.cancelled) return;
-      if (!blob) { finishJob(job); progressSection.classList.add('hidden'); processBtn.disabled = false; showToast('Image export failed', 'error'); return; }
+    outputCanvas.toBlob(async blob => {
+      if (job.cancelled) { resolve(false); return; }
+      if (!blob) { finishJob(job); progressSection.classList.add('hidden'); processBtn.disabled = false; showToast('Image export failed', 'error'); resolve(false); return; }
+      await pngReady;
+      if (job.cancelled) { resolve(false); return; }
       finishJob(job);
       staticResultType = blob.type || 'image/png';
       const formatFallback = staticResultType !== requestedType;
@@ -983,6 +1020,7 @@ async function processStaticImage() {
       showToast(formatFallback
         ? (currentLang === 'vi' ? 'Trình duyệt không hỗ trợ định dạng đã chọn; đã xuất PNG.' : 'Selected format is unsupported; exported PNG.')
         : t('toastBgRemoved'), formatFallback ? 'info' : 'success');
+      resolve(true);
     }, requestedType, requestedType === 'image/png' ? undefined : 0.9);
   }, 50);
 }
@@ -1078,13 +1116,16 @@ img2gifClearBtn.addEventListener('click', () => {
   img2gifDropZone.querySelector('p:first-of-type').textContent = t('img2gifDropTitle');
 });
 
-img2gifConvertBtn.addEventListener('click', async () => {
+img2gifConvertBtn.addEventListener('click', () => createImg2Gif());
+
+async function createImg2Gif() {
   // Determine image list based on current mode
   let imagesToProcess = [];
-  
+
   if (img2gifCurrentMode === 'original') {
-    // Mode 1: Use the original (or processed) static image
-    const srcImg = (resultImg.src.startsWith('blob:') && !resultImg.classList.contains('hidden')) ? resultImg : staticImgObj;
+    // Mode 1: ảnh đã xóa nền (giữ alpha) nếu có, không lấy ảnh đang hiển thị
+    // ở ô kết quả vì đó có thể là GIF/JPEG đã mất độ trong suốt.
+    const srcImg = staticProcessedImg || staticImgObj;
     if (!isStaticImage || !srcImg) {
       showToast(t('img2gifNoOriginalHint'), 'error');
       return;
@@ -1135,29 +1176,42 @@ img2gifConvertBtn.addEventListener('click', async () => {
   }
   if (job.cancelled) { if (workerBlobUrl) URL.revokeObjectURL(workerBlobUrl); return; }
   
+  img2gifCanvas.width = outW;
+  img2gifCanvas.height = outH;
+  const ctx = img2gifCanvas.getContext('2d', { willReadFrequently: true });
+
+  // Đọc toàn bộ frame (còn alpha) trước để chọn màu key trong suốt an toàn.
+  const frames = [];
+  for (let i = 0; i < imagesToProcess.length; i++) {
+    if (job.cancelled) { if (workerBlobUrl) URL.revokeObjectURL(workerBlobUrl); return; }
+    updateProgress(Math.round((i / imagesToProcess.length) * 70), `Đang xử lý ảnh ${i+1}/${imagesToProcess.length}`);
+    ctx.clearRect(0, 0, outW, outH);
+    ctx.drawImage(imagesToProcess[i].img, 0, 0, outW, outH);
+    frames.push({ imgData: ctx.getImageData(0, 0, outW, outH) });
+    await sleep(5);
+  }
+  if (job.cancelled) { if (workerBlobUrl) URL.revokeObjectURL(workerBlobUrl); return; }
+
+  // gif.js không giữ alpha: thiếu `transparent` thì pixel trong suốt thành màu đen.
+  const transparentKey = chooseGifTransparencyKey(frames);
   const gifOpts: any = {
     workers: workerBlobUrl ? 4 : 0,
     quality,
     width: outW,
     height: outH,
-    repeat: loop
+    repeat: loop,
+    transparent: transparentKey,
   };
   if (workerBlobUrl) gifOpts.workerScript = workerBlobUrl;
   const gif = new window.GIF(gifOpts);
   job.gif = gif;
   job.cleanup = () => { if (workerBlobUrl) URL.revokeObjectURL(workerBlobUrl); };
-  
-  img2gifCanvas.width = outW;
-  img2gifCanvas.height = outH;
-  const ctx = img2gifCanvas.getContext('2d');
-  
-  for (let i = 0; i < imagesToProcess.length; i++) {
-    if (job.cancelled) return;
-    updateProgress(Math.round((i / imagesToProcess.length) * 70), `Đang xử lý ảnh ${i+1}/${imagesToProcess.length}`);
-    ctx.clearRect(0, 0, outW, outH);
-    ctx.drawImage(imagesToProcess[i].img, 0, 0, outW, outH);
-    gif.addFrame(ctx, { copy: true, delay });
-    await sleep(5);
+
+  for (const frame of frames) {
+    applyGifTransparencyKey(frame.imgData.data, transparentKey);
+    ctx.putImageData(frame.imgData, 0, 0);
+    // dispose 2: xóa frame trước để vùng trong suốt không lộ ảnh cũ.
+    gif.addFrame(ctx, { copy: true, delay, dispose: 2 });
   }
   
   gif.on('progress', p => updateProgress(70 + Math.round(p * 29), 'Đang mã hóa GIF...'));
@@ -1195,7 +1249,7 @@ img2gifConvertBtn.addEventListener('click', async () => {
   });
   
   if (!job.cancelled) gif.render();
-});
+}
 
 // ─── Video to GIF Feature ────────────────────────────────────────────────────
 async function getGifWorkerUrl() {
@@ -3562,6 +3616,7 @@ function resetAll() {
   frameCount  = 0;
   frameDelays = [];
   customSeeds = [];
+  clearStaticProcessed();
   if (sourceBlobUrl) { URL.revokeObjectURL(sourceBlobUrl); sourceBlobUrl = null; }
   if (resultBlobUrl) { URL.revokeObjectURL(resultBlobUrl); resultBlobUrl = null; }
   if (videoToGifUrl) { URL.revokeObjectURL(videoToGifUrl); videoToGifUrl = null; }
