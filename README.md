@@ -134,6 +134,7 @@ Giao diện công cụ hiện được gắn trong trang React, còn các thao t
    ```bash
    npm run dev
    ```
+   Dừng máy chủ đang chạy bằng `Ctrl+C` trước khi khởi động lại. Không dùng `npx serve .` tại thư mục gốc: lệnh đó phục vụ mã nguồn chưa được Vite biên dịch và sẽ gây lỗi 404 với `/src/main.tsx`.
 
 4. **Đóng gói và chạy bản chính thức**:
    ```bash
