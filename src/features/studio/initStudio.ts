@@ -184,10 +184,22 @@ let staticResultType = 'image/png';
 // Ảnh tĩnh đã xóa nền gần nhất, dùng làm nguồn cho "Ảnh → GIF" (giữ alpha).
 let staticProcessedImg: HTMLImageElement | null = null;
 let staticProcessedUrl: string | null = null;
+// Bật sau lần xóa nền đầu tiên (kể cả khi đang chạy) để đổi thông số tự xử lý lại.
+let staticAutoUpdate = false;
 function clearStaticProcessed(): void {
   if (staticProcessedUrl) URL.revokeObjectURL(staticProcessedUrl);
   staticProcessedUrl = null;
   staticProcessedImg = null;
+}
+// Kết quả riêng của tab Ảnh → GIF (tách khỏi resultBlobUrl của tab Xóa nền).
+let img2gifResultUrl: string | null = null;
+let img2gifResultMeta = '';
+let staticResultMeta = '';
+function clearImg2gifResult(): void {
+  if (img2gifResultUrl) URL.revokeObjectURL(img2gifResultUrl);
+  img2gifResultUrl = null;
+  img2gifResultMeta = '';
+  staticResultMeta = '';
 }
 
 // ─── i18n ─────────────────────────────────────────────────────────────────────
@@ -454,12 +466,25 @@ function switchTab(tab) {
       updateImg2gifOriginalPreview();
     }
 
-    if (resultBlobUrl) {
-      resultImg.src = resultBlobUrl;
+    // Mỗi tab giữ kết quả riêng: ảnh đã xóa nền (bgRemove) và GIF (imgToGif),
+    // để tải xuống không bị lẫn nội dung/đuôi file giữa hai tab.
+    const isImg2gif = tab === 'imgToGif' && isStaticImage;
+    const tabResultUrl = isImg2gif ? img2gifResultUrl : resultBlobUrl;
+    if (tabResultUrl) {
+      resultImg.src = tabResultUrl;
       resultImg.classList.remove('hidden');
       if (placeholderResult) placeholderResult.style.display = 'none';
+      resultMeta.textContent = isImg2gif ? img2gifResultMeta : staticResultMeta || resultMeta.textContent;
+      if (isImg2gif) {
+        if (successBadgeText) successBadgeText.textContent = t('successImgToGif');
+        downloadBtnText.textContent = t('downloadGif');
+      } else if (isStaticImage) {
+        if (successBadgeText) successBadgeText.textContent = t('successBgRemoved');
+        downloadBtnText.textContent = t('downloadImage');
+      }
       downloadSection.classList.remove('hidden');
     } else {
+      if (isImg2gif || isStaticImage) resultMeta.textContent = '';
       resultImg.classList.add('hidden');
       if (placeholderResult) placeholderResult.style.display = '';
       downloadSection.classList.add('hidden');
@@ -522,9 +547,25 @@ fileInput.addEventListener('change', () => {
 });
 
 // ─── Controls ─────────────────────────────────────────────────────────────────
-bgColorInput.addEventListener('input', () => { colorValue.textContent = bgColorInput.value; });
-toleranceSlider.addEventListener('input', () => { toleranceVal.textContent = toleranceSlider.value; });
-featherSlider.addEventListener('input', () => { featherVal.textContent = featherSlider.value; });
+bgColorInput.addEventListener('input', () => { colorValue.textContent = bgColorInput.value; scheduleStaticReprocess(); });
+toleranceSlider.addEventListener('input', () => { toleranceVal.textContent = toleranceSlider.value; scheduleStaticReprocess(); });
+featherSlider.addEventListener('input', () => { featherVal.textContent = featherSlider.value; scheduleStaticReprocess(); });
+el('staticExportFormat')?.addEventListener('change', () => scheduleStaticReprocess(0));
+
+// Khi ảnh tĩnh đã có kết quả xóa nền, đổi thông số sẽ tự xử lý lại
+// (giống tab Ảnh → GIF) thay vì phải bấm "Xóa nền" lần nữa.
+let staticReprocessTimer: ReturnType<typeof setTimeout> | null = null;
+function scheduleStaticReprocess(delay = 250): void {
+  if (staticReprocessTimer) clearTimeout(staticReprocessTimer);
+  staticReprocessTimer = null;
+  if (!isStaticImage || !staticAutoUpdate) return;
+  if (currentTab !== 'bgRemove' && currentTab !== 'imgToGif') return;
+  staticReprocessTimer = setTimeout(async () => {
+    staticReprocessTimer = null;
+    const ok = await processStaticImage({ quiet: true });
+    if (ok && currentTab === 'imgToGif' && img2gifCurrentMode === 'original') createImg2Gif();
+  }, delay);
+}
 speedSlider.addEventListener('input', () => { speedVal.textContent = parseFloat(speedSlider.value).toFixed(2); });
 
 // ─── Image to GIF Mode Switcher ─────────────────────────────────────────────
@@ -686,6 +727,7 @@ eyedropBtn.addEventListener('click', () => {
     new EyeDropper().open().then(r => {
       bgColorInput.value = r.sRGBHex;
       colorValue.textContent = r.sRGBHex;
+      scheduleStaticReprocess(0);
     }).catch(() => {});
     return;
   }
@@ -738,6 +780,7 @@ originalImg.addEventListener('click', async e => {
   document.body.classList.remove('eyedrop-mode');
   eyedropHint.style.display = 'none';
   showToast(t('toastColorSelected', { hex }), 'success');
+  scheduleStaticReprocess(0);
 });
 
 // ─── Load File ────────────────────────────────────────────────────────────────
@@ -760,6 +803,8 @@ function loadFile(file, preserveBatch = false) {
   frameDelays = [];
   customSeeds = [];
   clearStaticProcessed();
+  staticAutoUpdate = false;
+  clearImg2gifResult();
   if (sourceBlobUrl) { URL.revokeObjectURL(sourceBlobUrl); sourceBlobUrl = null; }
   if (resultBlobUrl) { URL.revokeObjectURL(resultBlobUrl); resultBlobUrl = null; }
   if (videoToGifUrl) { URL.revokeObjectURL(videoToGifUrl); videoToGifUrl = null; }
@@ -929,12 +974,13 @@ function autoDetectBgColor(canvas) {
 
 // ─── Process Static Image ─────────────────────────────────────────────────────
 /** Xóa nền ảnh tĩnh; trả về true khi kết quả đã sẵn sàng (kể cả staticProcessedImg). */
-function processStaticImage(): Promise<boolean> {
+function processStaticImage({ quiet = false } = {}): Promise<boolean> {
   if (!staticImgObj) return Promise.resolve(false);
-  return new Promise<boolean>(resolve => runStaticImageJob(resolve));
+  staticAutoUpdate = true;
+  return new Promise<boolean>(resolve => runStaticImageJob(resolve, quiet));
 }
 
-function runStaticImageJob(resolve: (ok: boolean) => void): void {
+function runStaticImageJob(resolve: (ok: boolean) => void, quiet: boolean): void {
   const job = beginJob();
 
   const tolerance = parseInt(toleranceSlider.value);
@@ -1006,18 +1052,21 @@ function runStaticImageJob(resolve: (ok: boolean) => void): void {
       const formatFallback = staticResultType !== requestedType;
       if (resultBlobUrl) URL.revokeObjectURL(resultBlobUrl);
       resultBlobUrl = URL.createObjectURL(blob);
-      resultImg.src = resultBlobUrl;
-      
-      placeholderResult.style.display = 'none';
-      resultImg.classList.remove('hidden');
-      resultMeta.textContent = `${t('previewResult')} · ${formatBytes(blob.size)}`;
-      
+      staticResultMeta = `${t('previewResult')} · ${formatBytes(blob.size)}`;
       progressSection.classList.add('hidden');
-      if (successBadgeText) successBadgeText.textContent = 'Xóa nền thành công!';
-      downloadBtnText.textContent = 'Tải xuống Ảnh';
-      downloadSection.classList.remove('hidden');
       processBtn.disabled = false;
-      showToast(formatFallback
+
+      // Ở tab Ảnh → GIF, ô kết quả là GIF; ảnh tĩnh chỉ hiện ở tab Xóa nền.
+      if (currentTab === 'bgRemove') {
+        resultImg.src = resultBlobUrl;
+        placeholderResult.style.display = 'none';
+        resultImg.classList.remove('hidden');
+        resultMeta.textContent = staticResultMeta;
+        if (successBadgeText) successBadgeText.textContent = t('successBgRemoved');
+        downloadBtnText.textContent = t('downloadImage');
+        downloadSection.classList.remove('hidden');
+      }
+      if (!quiet || formatFallback) showToast(formatFallback
         ? (currentLang === 'vi' ? 'Trình duyệt không hỗ trợ định dạng đã chọn; đã xuất PNG.' : 'Selected format is unsupported; exported PNG.')
         : t('toastBgRemoved'), formatFallback ? 'info' : 'success');
       resolve(true);
@@ -1210,8 +1259,8 @@ async function createImg2Gif() {
   for (const frame of frames) {
     applyGifTransparencyKey(frame.imgData.data, transparentKey);
     ctx.putImageData(frame.imgData, 0, 0);
-    // dispose 2: xóa frame trước để vùng trong suốt không lộ ảnh cũ.
-    gif.addFrame(ctx, { copy: true, delay, dispose: 2 });
+    // Có `transparent` thì gif.js tự dùng disposal 2 (xóa frame trước), vùng trong suốt không lộ ảnh cũ.
+    gif.addFrame(ctx, { copy: true, delay });
   }
   
   gif.on('progress', p => updateProgress(70 + Math.round(p * 29), 'Đang mã hóa GIF...'));
@@ -1220,11 +1269,12 @@ async function createImg2Gif() {
     if (job.cancelled) return;
     finishJob(job);
     if (workerBlobUrl) { URL.revokeObjectURL(workerBlobUrl); workerBlobUrl = null; }
-    if (resultBlobUrl) URL.revokeObjectURL(resultBlobUrl);
-    resultBlobUrl = URL.createObjectURL(blob);
-    
+    if (img2gifResultUrl) URL.revokeObjectURL(img2gifResultUrl);
+    img2gifResultUrl = URL.createObjectURL(blob);
+    img2gifResultMeta = `GIF · ${imagesToProcess.length} ảnh · ${formatBytes(blob.size)}`;
+
     // Show in the main result area
-    resultImg.src = resultBlobUrl;
+    resultImg.src = img2gifResultUrl;
     resultImg.classList.remove('hidden');
     placeholderResult.style.display = 'none';
     resultMeta.textContent = `GIF · ${imagesToProcess.length} ảnh · ${formatBytes(blob.size)}`;
@@ -3617,6 +3667,8 @@ function resetAll() {
   frameDelays = [];
   customSeeds = [];
   clearStaticProcessed();
+  staticAutoUpdate = false;
+  clearImg2gifResult();
   if (sourceBlobUrl) { URL.revokeObjectURL(sourceBlobUrl); sourceBlobUrl = null; }
   if (resultBlobUrl) { URL.revokeObjectURL(resultBlobUrl); resultBlobUrl = null; }
   if (videoToGifUrl) { URL.revokeObjectURL(videoToGifUrl); videoToGifUrl = null; }
@@ -3718,9 +3770,11 @@ function downloadResult() {
     return;
   }
 
-  if (!resultBlobUrl) return;
+  const useImg2gif = currentTab === 'imgToGif' && isStaticImage;
+  const href = useImg2gif ? img2gifResultUrl : resultBlobUrl;
+  if (!href) return;
   const a = document.createElement('a');
-  a.href = resultBlobUrl;
+  a.href = href;
   
   if (currentTab === 'imgToGif') {
     let baseName = 'animation';
